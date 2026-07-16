@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#6c72ff">
+    <meta name="color-scheme" content="dark">
+    <meta name="description" content="MediaPro Plus — stream media downloads to your device. Installable PWA.">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="MediaPro+">
+    <meta name="mobile-web-app-capable" content="yes">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <link rel="apple-touch-icon" href="/static/icons/icon-192.png">
+    <link rel="icon" type="image/png" sizes="192x192" href="/static/icons/icon-192.png">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    <link rel="stylesheet" href="/static/css/style.css">
+    <title>MediaPro Plus</title>
+</head>
+<body>
+    <div class="app">
+        <aside class="sidebar" id="sidebar">
+            <div class="logo">
+                <div class="logo-icon"><i class="fas fa-bolt"></i></div>
+                <div class="logo-text">
+                    <span class="logo-name">MediaPro Plus</span>
+                    <span class="logo-tag">PWA · Stream · No server storage</span>
+                </div>
+            </div>
+
+            <nav class="nav" aria-label="Main">
+                <button type="button" class="nav-btn active" data-tab="downloader">
+                    <i class="fas fa-download"></i><span>Downloader</span>
+                </button>
+                <button type="button" class="nav-btn" data-tab="transcript">
+                    <i class="fas fa-closed-captioning"></i><span>Transcript</span>
+                </button>
+                <button type="button" class="nav-btn" data-tab="thumbnail">
+                    <i class="fas fa-image"></i><span>Thumbnails</span>
+                </button>
+                <button type="button" class="nav-btn" data-tab="instagram">
+                    <i class="fab fa-instagram"></i><span>Instagram</span>
+                </button>
+                <button type="button" class="nav-btn" data-tab="about">
+                    <i class="fas fa-info-circle"></i><span>About / Install</span>
+                </button>
+            </nav>
+
+            <div class="sidebar-footer">
+                <div class="status" id="status">
+                    <span class="dot"></span>
+                    <span class="status-text">Checking…</span>
+                </div>
+                <button type="button" id="install-btn" class="btn-install hidden">
+                    <i class="fas fa-mobile-alt"></i> Install app
+                </button>
+            </div>
+        </aside>
+
+        <main class="main">
+            <header class="topbar">
+                <div>
+                    <h1 id="page-title">Downloader</h1>
+                    <p class="subtitle" id="page-subtitle">Files stream to your device — not saved on the server</p>
+                </div>
+                <button type="button" class="menu-toggle" id="menu-toggle" aria-label="Menu">
+                    <i class="fas fa-bars"></i>
+                </button>
+            </header>
+
+            <div class="banner-stream">
+                <i class="fas fa-shield-alt"></i>
+                <span>Direct stream mode: temp files are deleted after download or in a few minutes.</span>
+            </div>
+
+            <!-- DOWNLOADER -->
+            <section id="tab-downloader" class="tab active">
+                <div class="card">
+                    <div class="input-group">
+                        <i class="fas fa-link"></i>
+                        <input type="url" id="url-input" placeholder="YouTube, Instagram, TikTok, Facebook, X…" autocomplete="off" spellcheck="false">
+                        <button type="button" id="detect-btn" class="btn-secondary btn-sm">Detect</button>
+                    </div>
+                    <div id="platform-badge" class="platform-badge hidden"></div>
+                    <div id="info-panel" class="info-panel hidden">
+                        <img id="info-thumb" src="" alt="">
+                        <div class="info-text">
+                            <h3 id="info-title">—</h3>
+                            <p id="info-meta">—</p>
+                        </div>
+                    </div>
+                    <div class="options-grid">
+                        <div class="option-group">
+                            <label for="quality-select">Quality</label>
+                            <select id="quality-select">
+                                <option value="best">Best</option>
+                                <option value="4k">4K</option>
+                                <option value="1080p" selected>1080p</option>
+                                <option value="720p">720p</option>
+                                <option value="480p">480p</option>
+                                <option value="360p">360p</option>
+                                <option value="audio">MP3 320kbps</option>
+                            </select>
+                        </div>
+                        <div class="option-group">
+                            <label for="start-time">Start <span class="optional">(opt)</span></label>
+                            <input type="text" id="start-time" placeholder="1:20" inputmode="numeric">
+                        </div>
+                        <div class="option-group">
+                            <label for="end-time">End <span class="optional">(opt)</span></label>
+                            <input type="text" id="end-time" placeholder="3:45" inputmode="numeric">
+                        </div>
+                    </div>
+                    <div class="action-row">
+                        <button type="button" id="download-btn" class="btn-primary large">
+                            <i class="fas fa-cloud-download-alt"></i> Prepare &amp; download to device
+                        </button>
+                        <button type="button" id="info-btn" class="btn-secondary">
+                            <i class="fas fa-info-circle"></i> Info
+                        </button>
+                    </div>
+                    <div id="progress" class="progress hidden">
+                        <div class="spinner"></div>
+                        <span id="progress-text">Working…</span>
+                    </div>
+                    <div id="result" class="result hidden"></div>
+                </div>
+            </section>
+
+            <!-- TRANSCRIPT -->
+            <section id="tab-transcript" class="tab">
+                <div class="card">
+                    <p class="desc">YouTube captions (always light). Whisper needs <code>ENABLE_WHISPER=1</code> on the server (heavy — not ideal on free Render).</p>
+                    <div class="options-grid">
+                        <div class="option-group">
+                            <label for="transcript-lang">Language</label>
+                            <select id="transcript-lang">
+                                <option value="auto">Auto</option>
+                                <option value="en">English</option>
+                                <option value="hi">Hindi</option>
+                                <option value="pa">Punjabi</option>
+                            </select>
+                        </div>
+                        <div class="option-group">
+                            <label for="transcript-format">Format</label>
+                            <select id="transcript-format">
+                                <option value="txt">TXT</option>
+                                <option value="srt">SRT</option>
+                                <option value="vtt">VTT</option>
+                            </select>
+                        </div>
+                        <div class="option-group">
+                            <label for="transcript-mode">Mode</label>
+                            <select id="transcript-mode">
+                                <option value="auto">Auto</option>
+                                <option value="official">YouTube captions only</option>
+                                <option value="whisper">Whisper (if enabled)</option>
+                            </select>
+                        </div>
+                    </div>
+
+                    <div class="subcard">
+                        <h3 class="subcard-title"><i class="fas fa-link"></i> From link</h3>
+                        <div class="input-group">
+                            <i class="fas fa-globe"></i>
+                            <input type="url" id="transcript-url" placeholder="Any video URL…" autocomplete="off">
+                        </div>
+                        <button type="button" id="transcript-btn" class="btn-primary large">
+                            <i class="fas fa-magic"></i> Generate
+                        </button>
+                    </div>
+
+                    <div class="subcard">
+                        <h3 class="subcard-title"><i class="fas fa-file-audio"></i> Upload audio/video</h3>
+                        <div class="file-drop" id="file-drop">
+                            <input type="file" id="transcript-file" accept="audio/*,video/*">
+                            <div class="file-drop-ui">
+                                <i class="fas fa-cloud-upload-alt"></i>
+                                <span id="file-drop-label">Tap to choose file</span>
+                            </div>
+                        </div>
+                        <button type="button" id="transcript-upload-btn" class="btn-primary large">
+                            <i class="fas fa-microphone"></i> Transcribe upload
+                        </button>
+                    </div>
+
+                    <div id="transcript-progress" class="progress hidden">
+                        <div class="spinner"></div>
+                        <span id="transcript-progress-text">Generating…</span>
+                    </div>
+                    <div id="transcript-result" class="result hidden"></div>
+                </div>
+            </section>
+
+            <!-- THUMBNAIL -->
+            <section id="tab-thumbnail" class="tab">
+                <div class="card">
+                    <div class="input-group">
+                        <i class="fas fa-link"></i>
+                        <input type="url" id="thumb-url" placeholder="Video URL" autocomplete="off">
+                    </div>
+                    <button type="button" id="thumb-btn" class="btn-primary large">
+                        <i class="fas fa-download"></i> Download thumbnail
+                    </button>
+                    <div id="thumb-progress" class="progress hidden"><div class="spinner"></div><span>Fetching…</span></div>
+                    <div id="thumb-result" class="result hidden"></div>
+                </div>
+            </section>
+
+            <!-- INSTAGRAM -->
+            <section id="tab-instagram" class="tab">
+                <div class="card">
+                    <div class="subcard">
+                        <h3 class="subcard-title"><i class="fas fa-play-circle"></i> Single post / reel</h3>
+                        <div class="input-group">
+                            <i class="fab fa-instagram"></i>
+                            <input type="url" id="ig-single-url" placeholder="https://www.instagram.com/reel/…" autocomplete="off">
+                        </div>
+                        <button type="button" id="ig-single-btn" class="btn-primary large">
+                            <i class="fas fa-download"></i> Stream to device
+                        </button>
+                    </div>
+                    <div class="subcard">
+                        <h3 class="subcard-title"><i class="fas fa-user"></i> Public profile pack (ZIP)</h3>
+                        <p class="desc">Streams a ZIP to your phone — not kept on server. Max 50 items (free hosts may time out).</p>
+                        <div class="input-group">
+                            <i class="fab fa-instagram"></i>
+                            <input type="url" id="ig-profile-url" placeholder="https://www.instagram.com/username/" autocomplete="off">
+                        </div>
+                        <div class="options-grid">
+                            <div class="option-group">
+                                <label for="ig-max">Max items</label>
+                                <input type="number" id="ig-max" value="12" min="1" max="50">
+                            </div>
+                            <div class="option-group">
+                                <label class="check-label"><input type="checkbox" id="ig-include-posts" checked> Posts</label>
+                                <label class="check-label"><input type="checkbox" id="ig-include-reels" checked> Reels</label>
+                            </div>
+                        </div>
+                        <button type="button" id="ig-profile-btn" class="btn-primary large">
+                            <i class="fas fa-file-archive"></i> Pack &amp; download ZIP
+                        </button>
+                    </div>
+                    <div id="ig-progress" class="progress hidden"><div class="spinner"></div><span id="ig-progress-text">Working…</span></div>
+                    <div id="ig-result" class="result hidden"></div>
+                </div>
+            </section>
+
+            <!-- ABOUT / INSTALL -->
+            <section id="tab-about" class="tab">
+                <div class="card">
+                    <h2><i class="fas fa-mobile-alt"></i> Install on your phone</h2>
+                    <div class="install-steps">
+                        <div class="step">
+                            <strong>Android (Chrome)</strong>
+                            <p>Open this site → menu ⋮ → <em>Install app</em> or <em>Add to Home screen</em>.</p>
+                        </div>
+                        <div class="step">
+                            <strong>iPhone (Safari)</strong>
+                            <p>Open in Safari → Share → <em>Add to Home Screen</em>.</p>
+                        </div>
+                        <div class="step">
+                            <strong>Desktop</strong>
+                            <p>Chrome/Edge address bar install icon, or the Install button when available.</p>
+                        </div>
+                    </div>
+                    <p class="desc" style="margin-top:16px">
+                        Personal use: stream downloads to your device. Server keeps only short-lived temp files.
+                        Respect copyright and platform ToS.
+                    </p>
+                    <div id="about-health" class="result" style="margin-top:12px"></div>
+                </div>
+            </section>
+        </main>
+    </div>
+    <div class="overlay" id="overlay"></div>
+    <script src="/static/js/app.js"></script>
+</body>
+</html>
