@@ -1,0 +1,22 @@
+# MediaPro Plus — Render Blueprint
+# https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: mediapro-plus
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 4 --timeout 300
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.0"
+      - key: MEDIAPRO_SECRET
+        generateValue: true
+      - key: ENABLE_WHISPER
+        value: "0"
+      - key: TOKEN_TTL_SEC
+        value: "600"
+      - key: FLASK_DEBUG
+        value: "0"
+    # Note: Free tier has limited CPU/RAM and request timeouts.
+    # Install FFmpeg via native environment if available, or use a Docker image with FFmpeg.

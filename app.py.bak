@@ -1,0 +1,980 @@
+#!/usr/bin/env python3
+"""
+MediaPro — Professional local multi-platform media downloader & transcript tool.
+
+Features:
+  - YouTube video (4K / 1080p / 720p / 480p / 360p / Best) + MP3 320kbps + trim
+  - Instagram posts, reels, stories + full profile download
+  - Facebook, TikTok, X/Twitter via yt-dlp
+  - Auto platform detection
+  - Highest-quality thumbnails
+  - Transcript Pro: official YouTube captions + faster-whisper large-v3
+  - Download library with organized folders
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+from flask import Flask, jsonify, render_template, request, send_from_directory
+import yt_dlp
+
+# Official YouTube captions
+from youtube_transcript_api import YouTubeTranscriptApi
+from youtube_transcript_api.formatters import SRTFormatter, TextFormatter, WebVTTFormatter
+
+# Local Whisper (optional but recommended)
+try:
+    from faster_whisper import WhisperModel
+
+    WHISPER_AVAILABLE = True
+except ImportError:
+    WHISPER_AVAILABLE = False
+    print("[MediaPro] Warning: faster-whisper not installed. Local transcription disabled.")
+
+# ---------------------------------------------------------------------------
+# App & paths
+# ---------------------------------------------------------------------------
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("MEDIAPRO_SECRET", os.urandom(24).hex())
+app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024  # 500 MB
+
+BASE_DIR = Path(__file__).resolve().parent
+DOWNLOADS_DIR = BASE_DIR / "downloads"
+
+DOWNLOAD_FOLDERS = (
+    "youtube",
+    "instagram",
+    "facebook",
+    "tiktok",
+    "twitter",
+    "mp3",
+    "thumbnails",
+    "transcripts",
+    "audio",
+)
+
+for folder in DOWNLOAD_FOLDERS:
+    (DOWNLOADS_DIR / folder).mkdir(parents=True, exist_ok=True)
+
+# Lazy-loaded Whisper model
+_whisper_model: Optional[Any] = None
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def has_nvidia_gpu() -> bool:
+    """Return True if nvidia-smi is available and reports a GPU (Windows-safe)."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return False
+    try:
+        result = subprocess.run(
+            [smi, "-L"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        return result.returncode == 0 and bool(result.stdout.strip())
+    except Exception:
+        return False
+
+
+def get_whisper_model(size: str = "large-v3"):
+    """Load faster-whisper once (GPU float16 if available, else CPU int8)."""
+    global _whisper_model
+    if _whisper_model is not None:
+        return _whisper_model
+    if not WHISPER_AVAILABLE:
+        return None
+
+    use_gpu = has_nvidia_gpu()
+    device = "cuda" if use_gpu else "cpu"
+    compute_type = "float16" if use_gpu else "int8"
+    print(f"[MediaPro] Loading Whisper {size} on {device} ({compute_type})...")
+    _whisper_model = WhisperModel(size, device=device, compute_type=compute_type)
+    print("[MediaPro] Whisper model ready.")
+    return _whisper_model
+
+
+def detect_platform(url: str) -> str:
+    """Auto-detect platform from a media URL."""
+    u = (url or "").lower().strip()
+    if any(x in u for x in ("youtube.com", "youtu.be", "youtube-nocookie.com", "music.youtube.com")):
+        return "youtube"
+    if any(x in u for x in ("instagram.com", "instagr.am")):
+        return "instagram"
+    if any(x in u for x in ("facebook.com", "fb.watch", "fb.com", "fb.me")):
+        return "facebook"
+    if any(x in u for x in ("tiktok.com", "vm.tiktok.com", "vt.tiktok.com")):
+        return "tiktok"
+    if any(x in u for x in ("twitter.com", "x.com", "t.co")):
+        return "twitter"
+    if "vimeo.com" in u:
+        return "vimeo"
+    return "unknown"
+
+
+def extract_youtube_id(url: str) -> Optional[str]:
+    """Extract an 11-character YouTube video ID from common URL shapes."""
+    patterns = (
+        r"(?:v=|/v/|embed/|shorts/|live/)([0-9A-Za-z_-]{11})",
+        r"(?:youtu\.be/)([0-9A-Za-z_-]{11})",
+        r"^([0-9A-Za-z_-]{11})$",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, url)
+        if match:
+            return match.group(1)
+    return None
+
+
+def parse_time(t: Optional[str]) -> float:
+    """Parse 1:20, 01:20:30, or raw seconds into float seconds."""
+    if not t:
+        return 0.0
+    t = str(t).strip()
+    if not t:
+        return 0.0
+    parts = t.split(":")
+    try:
+        if len(parts) == 1:
+            return float(parts[0])
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + float(parts[1])
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    except (ValueError, TypeError):
+        return 0.0
+    return 0.0
+
+
+def format_timestamp(seconds: float, srt: bool = False) -> str:
+    """Format seconds as HH:MM:SS.mmm (or SRT comma style)."""
+    if seconds is None or seconds < 0:
+        seconds = 0.0
+    h = int(seconds // 3600)
+    m = int((seconds % 3600) // 60)
+    s = seconds % 60
+    if srt:
+        return f"{h:02d}:{m:02d}:{s:06.3f}".replace(".", ",")
+    return f"{h:02d}:{m:02d}:{s:06.3f}"
+
+
+def sanitize_filename(name: str, max_len: int = 150) -> str:
+    """Strip characters that are unsafe on Windows paths."""
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "file")
+    cleaned = cleaned.strip(" .")
+    return (cleaned or "file")[:max_len]
+
+
+def quality_format(quality: str) -> str:
+    """Map UI quality labels to yt-dlp format selectors (prefer MP4)."""
+    quality = (quality or "best").lower().strip()
+    mapping = {
+        "best": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best",
+        "4k": "bestvideo[height<=2160][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=2160]+bestaudio/best[height<=2160]",
+        "2160p": "bestvideo[height<=2160][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=2160]+bestaudio/best[height<=2160]",
+        "1080p": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best[height<=1080]",
+        "720p": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=720]+bestaudio/best[height<=720]",
+        "480p": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=480]+bestaudio/best[height<=480]",
+        "360p": "bestvideo[height<=360][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=360]+bestaudio/best[height<=360]",
+    }
+    return mapping.get(quality, mapping["best"])
+
+
+def make_download_ranges(start_time: Optional[str], end_time: Optional[str]):
+    """Build yt-dlp download_ranges callback for start/end trim."""
+    start = parse_time(start_time) if start_time else 0.0
+    end = parse_time(end_time) if end_time else None
+    if start <= 0 and end is None:
+        return None
+
+    def _ranges(_info_dict, _ydl):
+        return [{"start_time": start, "end_time": end}]
+
+    return _ranges
+
+
+def build_ydl_opts(
+    *,
+    output_dir: Path,
+    quality: str = "best",
+    audio_only: bool = False,
+    start_time: Optional[str] = None,
+    end_time: Optional[str] = None,
+    noplaylist: bool = True,
+    playlistend: Optional[int] = None,
+    outtmpl: Optional[str] = None,
+) -> dict:
+    """Construct shared yt-dlp options."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    template = outtmpl or str(output_dir / "%(title).120B [%(id)s].%(ext)s")
+
+    opts: dict[str, Any] = {
+        "outtmpl": template,
+        "quiet": True,
+        "no_warnings": True,
+        "ignoreerrors": False,
+        "noplaylist": noplaylist,
+        "retries": 5,
+        "fragment_retries": 5,
+        "concurrent_fragment_downloads": 4,
+        "http_headers": {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                "AppleWebKit/537.36 (KHTML, like Gecko) "
+                "Chrome/122.0.0.0 Safari/537.36"
+            )
+        },
+    }
+
+    if playlistend is not None:
+        opts["playlistend"] = playlistend
+
+    if audio_only:
+        opts["format"] = "bestaudio/best"
+        opts["postprocessors"] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "320",
+            }
+        ]
+    else:
+        opts["format"] = quality_format(quality)
+        opts["merge_output_format"] = "mp4"
+        opts["postprocessors"] = [
+            {"key": "FFmpegVideoRemuxer", "preferedformat": "mp4"}
+        ]
+
+    ranges = make_download_ranges(start_time, end_time)
+    if ranges is not None:
+        opts["download_ranges"] = ranges
+        opts["force_keyframes_at_cuts"] = True
+
+    return opts
+
+
+def resolve_downloaded_file(info: dict, output_dir: Path, audio_only: bool = False) -> Optional[Path]:
+    """Locate the file yt-dlp produced after download."""
+    if not info:
+        return None
+
+    # Playlist: take first entry with a file
+    if info.get("_type") == "playlist" and info.get("entries"):
+        for entry in info["entries"]:
+            if entry:
+                found = resolve_downloaded_file(entry, output_dir, audio_only)
+                if found:
+                    return found
+
+    requested = info.get("requested_downloads") or []
+    for item in requested:
+        fp = item.get("filepath")
+        if fp and Path(fp).exists():
+            return Path(fp)
+
+    video_id = info.get("id") or ""
+    candidates: list[Path] = []
+    if video_id:
+        candidates.extend(output_dir.rglob(f"*{video_id}*"))
+
+    # Also try prepare_filename-style stem
+    title = sanitize_filename(info.get("title") or "")
+    if title:
+        candidates.extend(output_dir.rglob(f"{title}*"))
+
+    # Prefer mp3 when audio_only
+    if audio_only:
+        mp3s = [p for p in candidates if p.is_file() and p.suffix.lower() == ".mp3"]
+        if mp3s:
+            return max(mp3s, key=lambda p: p.stat().st_mtime)
+
+    files = [p for p in candidates if p.is_file() and p.suffix.lower() not in (".part", ".ytdl", ".json")]
+    if files:
+        return max(files, key=lambda p: p.stat().st_mtime)
+
+    # Last resort: newest file in folder
+    all_files = [p for p in output_dir.rglob("*") if p.is_file() and not p.name.startswith(".")]
+    if all_files:
+        return max(all_files, key=lambda p: p.stat().st_mtime)
+    return None
+
+
+def path_to_download_url(path: Path) -> Optional[str]:
+    try:
+        rel = path.resolve().relative_to(DOWNLOADS_DIR.resolve())
+        return f"/downloads/{rel.as_posix()}"
+    except ValueError:
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Routes — UI
+# ---------------------------------------------------------------------------
+
+@app.route("/")
+def index():
+    return render_template("index.html")
+
+
+@app.route("/health")
+def health():
+    return jsonify(
+        {
+            "status": "ok",
+            "whisper": WHISPER_AVAILABLE,
+            "gpu": has_nvidia_gpu(),
+            "ffmpeg": shutil.which("ffmpeg") is not None,
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Routes — API
+# ---------------------------------------------------------------------------
+
+@app.route("/api/detect", methods=["POST"])
+def api_detect():
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
+    if not url:
+        return jsonify({"error": "No URL provided"}), 400
+
+    platform = detect_platform(url)
+    video_id = extract_youtube_id(url) if platform == "youtube" else None
+    return jsonify(
+        {
+            "platform": platform,
+            "video_id": video_id,
+            "supported": platform != "unknown",
+        }
+    )
+
+
+@app.route("/api/info", methods=["POST"])
+def api_info():
+    """Fetch metadata without downloading media."""
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
+    if not url:
+        return jsonify({"error": "No URL provided"}), 400
+
+    platform = detect_platform(url)
+    try:
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "noplaylist": True,
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+
+        formats = []
+        seen_heights: set[int] = set()
+        for f in info.get("formats") or []:
+            height = f.get("height")
+            if not height or height in seen_heights:
+                continue
+            if f.get("vcodec") in (None, "none"):
+                continue
+            seen_heights.add(height)
+            formats.append(
+                {
+                    "height": height,
+                    "ext": f.get("ext"),
+                    "format_id": f.get("format_id"),
+                    "filesize": f.get("filesize") or f.get("filesize_approx"),
+                    "fps": f.get("fps"),
+                }
+            )
+        formats.sort(key=lambda x: x["height"] or 0, reverse=True)
+
+        return jsonify(
+            {
+                "success": True,
+                "platform": platform,
+                "title": info.get("title"),
+                "uploader": info.get("uploader") or info.get("channel") or info.get("uploader_id"),
+                "duration": info.get("duration"),
+                "thumbnail": info.get("thumbnail"),
+                "description": (info.get("description") or "")[:500],
+                "view_count": info.get("view_count"),
+                "formats": formats[:20],
+                "id": info.get("id"),
+            }
+        )
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+
+
+@app.route("/api/download", methods=["POST"])
+def api_download():
+    """Universal download endpoint: video, audio, thumbnail, transcript."""
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
+    quality = (data.get("quality") or "best").strip()
+    audio_only = bool(data.get("audio_only")) or data.get("type") == "audio" or quality == "audio"
+    start_time = (data.get("start_time") or "").strip() or None
+    end_time = (data.get("end_time") or "").strip() or None
+    download_type = (data.get("type") or "video").strip().lower()
+
+    if not url:
+        return jsonify({"success": False, "error": "URL required"}), 400
+
+    platform = detect_platform(url)
+
+    try:
+        if download_type == "thumbnail":
+            return download_thumbnail(url)
+        if download_type == "transcript":
+            return download_transcript(
+                url,
+                lang=(data.get("lang") or "auto"),
+                fmt=(data.get("format") or "txt"),
+                mode=(data.get("mode") or "auto"),
+            )
+
+        if platform == "unknown":
+            return jsonify(
+                {
+                    "success": False,
+                    "error": "Unsupported platform. Use YouTube, Instagram, Facebook, TikTok, or X/Twitter.",
+                }
+            ), 400
+
+        # Output folder
+        if audio_only:
+            folder = DOWNLOADS_DIR / "mp3"
+        else:
+            folder = DOWNLOADS_DIR / platform
+            folder.mkdir(parents=True, exist_ok=True)
+
+        # Instagram single post/reel/story or profile link
+        is_ig_profile = False
+        if platform == "instagram":
+            lower = url.lower()
+            is_ig_profile = not any(
+                x in lower for x in ("/p/", "/reel/", "/reels/", "/stories/", "/tv/")
+            )
+            if is_ig_profile:
+                # Prefer dedicated profile endpoint for full dumps
+                folder = DOWNLOADS_DIR / "instagram"
+                outtmpl = str(folder / "%(uploader)s" / "%(title).100B [%(id)s].%(ext)s")
+                ydl_opts = build_ydl_opts(
+                    output_dir=folder,
+                    quality=quality,
+                    audio_only=audio_only,
+                    start_time=start_time,
+                    end_time=end_time,
+                    noplaylist=False,
+                    playlistend=int(data.get("max_items") or 50),
+                    outtmpl=outtmpl,
+                )
+            else:
+                # Posts / reels / stories → username subfolder
+                outtmpl = str(folder / "%(uploader)s" / "%(title).100B [%(id)s].%(ext)s")
+                ydl_opts = build_ydl_opts(
+                    output_dir=folder,
+                    quality=quality,
+                    audio_only=audio_only,
+                    start_time=start_time,
+                    end_time=end_time,
+                    outtmpl=outtmpl,
+                )
+        else:
+            ydl_opts = build_ydl_opts(
+                output_dir=folder,
+                quality=quality,
+                audio_only=audio_only,
+                start_time=start_time,
+                end_time=end_time,
+            )
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+
+        final_path = resolve_downloaded_file(info, folder, audio_only=audio_only)
+        rel = None
+        download_url = None
+        if final_path and final_path.exists():
+            download_url = path_to_download_url(final_path)
+            try:
+                rel = str(final_path.resolve().relative_to(DOWNLOADS_DIR.resolve()))
+            except ValueError:
+                rel = final_path.name
+
+        return jsonify(
+            {
+                "success": True,
+                "message": "Download complete!",
+                "platform": platform,
+                "title": (info or {}).get("title"),
+                "filename": final_path.name if final_path else None,
+                "path": rel,
+                "download_url": download_url,
+                "filesize": final_path.stat().st_size if final_path and final_path.exists() else None,
+                "trimmed": bool(start_time or end_time),
+            }
+        )
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+def download_thumbnail(url: str):
+    """Save the highest-quality thumbnail available."""
+    thumb_dir = DOWNLOADS_DIR / "thumbnails"
+    thumb_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        ydl_opts = {
+            "quiet": True,
+            "no_warnings": True,
+            "skip_download": True,
+            "writethumbnail": True,
+            "outtmpl": str(thumb_dir / "%(title).100B [%(id)s]"),
+            "postprocessors": [{"key": "FFmpegThumbnailsConvertor", "format": "jpg"}],
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+
+        video_id = (info or {}).get("id") or ""
+        title = sanitize_filename((info or {}).get("title") or "thumbnail")
+        remote = (info or {}).get("thumbnail")
+
+        # Prefer maxres for YouTube when possible
+        platform = detect_platform(url)
+        ytid = extract_youtube_id(url)
+        if platform == "youtube" and ytid:
+            import requests
+
+            candidates = [
+                f"https://i.ytimg.com/vi/{ytid}/maxresdefault.jpg",
+                f"https://i.ytimg.com/vi/{ytid}/sddefault.jpg",
+                f"https://i.ytimg.com/vi/{ytid}/hqdefault.jpg",
+            ]
+            for cand in candidates:
+                try:
+                    r = requests.get(cand, timeout=15)
+                    if r.status_code == 200 and len(r.content) > 5000:
+                        out = thumb_dir / f"{title} [{ytid}].jpg"
+                        out.write_bytes(r.content)
+                        return jsonify(
+                            {
+                                "success": True,
+                                "title": (info or {}).get("title"),
+                                "thumbnail_url": cand,
+                                "local_path": path_to_download_url(out),
+                                "filename": out.name,
+                            }
+                        )
+                except Exception:
+                    continue
+
+        # Fall back to whatever yt-dlp wrote
+        local = None
+        if video_id:
+            matches = sorted(
+                [p for p in thumb_dir.glob(f"*{video_id}*") if p.is_file()],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+            if matches:
+                local = matches[0]
+
+        if local is None and remote:
+            import requests
+
+            try:
+                r = requests.get(remote, timeout=20)
+                r.raise_for_status()
+                ext = Path(remote.split("?")[0]).suffix or ".jpg"
+                if ext.lower() not in (".jpg", ".jpeg", ".png", ".webp"):
+                    ext = ".jpg"
+                local = thumb_dir / f"{title} [{video_id or 'img'}]{ext}"
+                local.write_bytes(r.content)
+            except Exception:
+                local = None
+
+        return jsonify(
+            {
+                "success": True,
+                "title": (info or {}).get("title"),
+                "thumbnail_url": remote,
+                "local_path": path_to_download_url(local) if local else None,
+                "filename": local.name if local else None,
+            }
+        )
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+def download_transcript(url: str, lang: str = "auto", fmt: str = "txt", mode: str = "auto"):
+    """
+    Transcript Pro:
+      mode=official → YouTube captions only
+      mode=whisper  → local faster-whisper only
+      mode=auto     → official first, then Whisper fallback
+    """
+    platform = detect_platform(url)
+    video_id = extract_youtube_id(url)
+    fmt = (fmt or "txt").lower()
+    lang = (lang or "auto").lower()
+    mode = (mode or "auto").lower()
+
+    if mode in ("official", "auto") and platform == "youtube" and video_id:
+        try:
+            return _official_youtube_transcript(video_id, lang, fmt)
+        except Exception as exc:
+            if mode == "official":
+                return jsonify(
+                    {
+                        "success": False,
+                        "error": f"Official captions unavailable: {exc}",
+                    }
+                ), 400
+            print(f"[MediaPro] Official captions failed ({exc}); falling back to Whisper...")
+
+    if mode in ("whisper", "auto"):
+        return whisper_transcript(url, lang, fmt)
+
+    return jsonify({"success": False, "error": "Unable to generate transcript."}), 400
+
+
+def _official_youtube_transcript(video_id: str, lang: str, fmt: str):
+    """Fetch official / auto-generated YouTube captions (new youtube-transcript-api)."""
+    api = YouTubeTranscriptApi()
+    transcript_list = api.list(video_id)
+
+    # Language preference list
+    if lang in ("auto", "", "none"):
+        preferred = ["en", "hi", "pa", "en-US", "en-GB"]
+    else:
+        preferred = [lang, "en"]
+
+    transcript = None
+    last_err = None
+    try:
+        transcript = transcript_list.find_transcript(preferred)
+    except Exception as e1:
+        last_err = e1
+        try:
+            transcript = transcript_list.find_generated_transcript(preferred)
+        except Exception as e2:
+            last_err = e2
+            # Take any available
+            try:
+                available = list(transcript_list)
+                if available:
+                    transcript = available[0]
+            except Exception as e3:
+                last_err = e3
+
+    if transcript is None:
+        raise RuntimeError(str(last_err) or "No captions found")
+
+    fetched = transcript.fetch()
+
+    # Convert to list of dicts for formatters / custom TXT with timestamps
+    snippets = []
+    for item in fetched:
+        # FetchedTranscriptSnippet objects
+        start = getattr(item, "start", None)
+        duration = getattr(item, "duration", None)
+        text = getattr(item, "text", None)
+        if text is None and isinstance(item, dict):
+            start = item.get("start", 0)
+            duration = item.get("duration", 0)
+            text = item.get("text", "")
+        snippets.append(
+            {
+                "text": (text or "").strip(),
+                "start": float(start or 0),
+                "duration": float(duration or 0),
+            }
+        )
+
+    language_code = getattr(transcript, "language_code", lang)
+    is_generated = bool(getattr(transcript, "is_generated", False))
+
+    if fmt == "srt":
+        content = SRTFormatter().format_transcript(snippets)
+        ext = "srt"
+    elif fmt == "vtt":
+        content = WebVTTFormatter().format_transcript(snippets)
+        ext = "vtt"
+    else:
+        # TXT with timestamps (DownSub-style)
+        lines = []
+        for s in snippets:
+            start = format_timestamp(s["start"])
+            end = format_timestamp(s["start"] + s["duration"])
+            lines.append(f"[{start} --> {end}] {s['text']}")
+        content = "\n".join(lines)
+        ext = "txt"
+
+    safe = sanitize_filename(f"yt_{video_id}_{language_code}")
+    out_path = DOWNLOADS_DIR / "transcripts" / f"{safe}.{ext}"
+    out_path.write_text(content, encoding="utf-8")
+
+    preview = content if len(content) <= 4000 else content[:4000] + "\n..."
+    return jsonify(
+        {
+            "success": True,
+            "source": "youtube_official",
+            "language": language_code,
+            "is_generated": is_generated,
+            "text": preview,
+            "full_text": content,
+            "filename": out_path.name,
+            "download_url": path_to_download_url(out_path),
+            "format": ext,
+        }
+    )
+
+
+def whisper_transcript(url: str, lang: str = "auto", fmt: str = "txt"):
+    """Download audio with yt-dlp, then transcribe with faster-whisper large-v3."""
+    if not WHISPER_AVAILABLE:
+        return jsonify(
+            {
+                "success": False,
+                "error": "faster-whisper is not installed. Run: pip install faster-whisper",
+            }
+        ), 500
+
+    if shutil.which("ffmpeg") is None:
+        return jsonify(
+            {
+                "success": False,
+                "error": "FFmpeg not found on PATH. Install FFmpeg and restart MediaPro.",
+            }
+        ), 500
+
+    audio_dir = DOWNLOADS_DIR / "audio"
+    audio_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        ydl_opts = {
+            "format": "bestaudio/best",
+            "outtmpl": str(audio_dir / "%(id)s.%(ext)s"),
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": True,
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ],
+        }
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+
+        video_id = (info or {}).get("id") or "audio"
+        audio_path = audio_dir / f"{video_id}.mp3"
+        if not audio_path.exists():
+            matches = list(audio_dir.glob(f"{video_id}*"))
+            audio_path = matches[0] if matches else None
+        if not audio_path or not audio_path.exists():
+            return jsonify({"success": False, "error": "Could not download audio for Whisper."}), 500
+
+        model = get_whisper_model("large-v3")
+        if model is None:
+            return jsonify({"success": False, "error": "Whisper model failed to load."}), 500
+
+        language = None if lang in ("auto", "", "none") else lang
+        segments, winfo = model.transcribe(
+            str(audio_path),
+            language=language,
+            beam_size=5,
+            vad_filter=True,
+            word_timestamps=False,
+        )
+
+        segment_list = list(segments)
+        detected_lang = getattr(winfo, "language", language or "unknown")
+        lang_prob = float(getattr(winfo, "language_probability", 0) or 0)
+
+        txt_lines = []
+        srt_blocks = []
+        vtt_blocks = ["WEBVTT", ""]
+
+        for i, seg in enumerate(segment_list, 1):
+            start = format_timestamp(seg.start)
+            end = format_timestamp(seg.end)
+            text = (seg.text or "").strip()
+            txt_lines.append(f"[{start} --> {end}] {text}")
+            srt_blocks.append(
+                f"{i}\n{format_timestamp(seg.start, srt=True)} --> {format_timestamp(seg.end, srt=True)}\n{text}\n"
+            )
+            vtt_blocks.append(f"{start} --> {end}\n{text}\n")
+
+        if fmt == "srt":
+            content = "\n".join(srt_blocks)
+            ext = "srt"
+        elif fmt == "vtt":
+            content = "\n".join(vtt_blocks)
+            ext = "vtt"
+        else:
+            content = "\n".join(txt_lines)
+            ext = "txt"
+
+        safe = sanitize_filename(f"whisper_{video_id}_{detected_lang}")
+        out_path = DOWNLOADS_DIR / "transcripts" / f"{safe}.{ext}"
+        out_path.write_text(content, encoding="utf-8")
+
+        preview = content if len(content) <= 4000 else content[:4000] + "\n..."
+        return jsonify(
+            {
+                "success": True,
+                "source": "whisper_local",
+                "language": detected_lang,
+                "language_probability": round(lang_prob, 3),
+                "text": preview,
+                "full_text": content,
+                "filename": out_path.name,
+                "download_url": path_to_download_url(out_path),
+                "format": ext,
+                "duration": (info or {}).get("duration"),
+            }
+        )
+    except Exception as exc:
+        return jsonify({"success": False, "error": f"Whisper failed: {exc}"}), 500
+
+
+@app.route("/api/instagram/profile", methods=["POST"])
+def api_instagram_profile():
+    """Download an entire public Instagram profile (posts + reels) into username folders."""
+    data = request.get_json(silent=True) or {}
+    url = (data.get("url") or "").strip()
+    max_items = int(data.get("max_items") or 30)
+    max_items = max(1, min(max_items, 200))
+
+    if not url:
+        return jsonify({"success": False, "error": "Instagram profile URL required"}), 400
+    if "instagram.com" not in url.lower():
+        return jsonify({"success": False, "error": "Not an Instagram URL"}), 400
+
+    try:
+        folder = DOWNLOADS_DIR / "instagram"
+        folder.mkdir(parents=True, exist_ok=True)
+        outtmpl = str(folder / "%(uploader)s" / "%(title).100B [%(id)s].%(ext)s")
+
+        ydl_opts = build_ydl_opts(
+            output_dir=folder,
+            quality="best",
+            audio_only=False,
+            noplaylist=False,
+            playlistend=max_items,
+            outtmpl=outtmpl,
+        )
+        ydl_opts["ignoreerrors"] = True
+
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=True)
+
+        uploader = None
+        if info:
+            uploader = info.get("uploader") or info.get("channel") or info.get("uploader_id")
+            if not uploader and info.get("entries"):
+                for entry in info["entries"]:
+                    if entry:
+                        uploader = entry.get("uploader") or entry.get("channel")
+                        if uploader:
+                            break
+
+        count = 0
+        user_folder = None
+        if uploader:
+            user_folder = folder / sanitize_filename(uploader)
+            if user_folder.exists():
+                count = sum(1 for p in user_folder.rglob("*") if p.is_file())
+
+        return jsonify(
+            {
+                "success": True,
+                "message": f"Downloaded profile media (up to {max_items} items).",
+                "uploader": uploader,
+                "file_count": count,
+                "folder": f"/downloads/instagram/{sanitize_filename(uploader)}/" if uploader else "/downloads/instagram/",
+            }
+        )
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route("/downloads/<path:filename>")
+def serve_download(filename):
+    """Serve files from the downloads tree (attachment)."""
+    # Prevent path traversal
+    target = (DOWNLOADS_DIR / filename).resolve()
+    if not str(target).startswith(str(DOWNLOADS_DIR.resolve())):
+        return jsonify({"error": "Invalid path"}), 400
+    if not target.exists() or not target.is_file():
+        return jsonify({"error": "File not found"}), 404
+    return send_from_directory(target.parent, target.name, as_attachment=True)
+
+
+@app.route("/api/list-downloads")
+def list_downloads():
+    """List recent downloads for the Library tab."""
+    files = []
+    for path in DOWNLOADS_DIR.rglob("*"):
+        if not path.is_file() or path.name.startswith("."):
+            continue
+        if path.suffix.lower() in (".part", ".ytdl"):
+            continue
+        try:
+            rel = path.relative_to(DOWNLOADS_DIR)
+            stat = path.stat()
+            files.append(
+                {
+                    "name": path.name,
+                    "path": rel.as_posix(),
+                    "folder": rel.parts[0] if len(rel.parts) > 1 else "root",
+                    "size": stat.st_size,
+                    "modified": datetime.fromtimestamp(stat.st_mtime).isoformat(),
+                    "url": f"/downloads/{rel.as_posix()}",
+                }
+            )
+        except Exception:
+            continue
+
+    files.sort(key=lambda x: x["modified"], reverse=True)
+    return jsonify({"files": files[:100], "total": len(files)})
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    gpu = has_nvidia_gpu()
+    ffmpeg_ok = shutil.which("ffmpeg") is not None
+    print("=" * 64)
+    print("  MediaPro — Local Media Downloader & Transcript Pro")
+    print("=" * 64)
+    print(f"  Downloads : {DOWNLOADS_DIR}")
+    print(f"  Whisper   : {'available' if WHISPER_AVAILABLE else 'not installed'}")
+    print(f"  GPU       : {'yes (CUDA)' if gpu else 'no (CPU)'}")
+    print(f"  FFmpeg    : {'found' if ffmpeg_ok else 'MISSING — install FFmpeg!'}")
+    print("  Open      : http://127.0.0.1:5000")
+    print("=" * 64)
+    if not ffmpeg_ok:
+        print("  WARNING: FFmpeg is required for MP3, merge, trim, and Whisper.")
+        print("  Install with: winget install FFmpeg")
+        print("=" * 64)
+    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)

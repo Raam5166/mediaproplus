@@ -1,0 +1,12 @@
+venv/
+.venv/
+__pycache__/
+*.pyc
+.env
+tmp/
+downloads/
+*.part
+*.ytdl
+.DS_Store
+.idea/
+.vscode/
